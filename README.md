@@ -1,22 +1,44 @@
 # DSH 会话恢复 · DSH Session Recovery
 
-`dsh-resilience` 在 DeepSeek Harness 中实时拦截推理复读，并用同一个恢复队列处理正文循环、重复工具调用和意外中断。
+`dsh-resilience` 在 DeepSeek Harness 中结合 DSH Loop Guard 的循环检测和 Auto Continue 的会话恢复能力。检测和恢复共用一个调度器。
 
-- 推理中反复输出 `Let me write.` 等短句时，插件按重复模式判断，并在当前生成过程中截断。续跑会保留原任务和已完成的工具结果，清理已识别的复读推理，并提示模型换一种方式推进。它会尝试续跑一次，再次陷入推理循环时停止。
-- 手动停止会话、已有用户消息在等待，或推理截断时上一项工具的结果还未确认，都会阻止自动续跑这次推理。
-- 可恢复的网络错误、超时、输出触顶和空回合仍走会话恢复策略。可设置宽限时间、退避和次数，也可在输入框旁暂停当前会话。公网 DNS 连通性探测默认关闭，便于办公网部署。
+- **单次生成**。实时检测推理和正文中的逐字复读、固定周期重复和短语重排。连续裸 `Let me` 或少量相同短句反复交替时也可触发。每条 `Let me …` 都有不同内容时，短语规则不会触发。
+- **连续模型调用**。检测连续只有推理却没有正文或工具调用，以及连续复述同一段推理。可设置记录提醒、纠偏或终止，也有单独的重复工具调用检测。
+- **故障恢复**。处理可恢复的网络错误、超时、限流、输出触顶、空回合及宿主重启造成的中断。支持退避、次数上限、每会话的暂停和恢复，以及可选的自主循环。公网 DNS 连通性探测默认关闭，可按环境启用。
+- **截断后续跑**。默认去掉已识别的重复片段，保留原任务和已完成的工具结果，带着纠偏消息尝试续跑一次。再次陷入流内复读、用户已经手动停止或有新消息、工具结果仍未确认时，本次自动续跑会结束或让位给用户。
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/leon-test10/dsh-resilience/releases) 下载 `dsh-resilience-0.1.1.tgz`，在 DSH 的「插件 → 添加插件」选择本地压缩包。文件已包含构建产物，沿用现有 DSH 宿主提供的依赖。建议在同一个配置中只启用一套循环守卫或自动续跑机制。设置页中的插件名为「会话恢复」。
+从 GitHub Releases 下载 `dsh-resilience-0.2.0.tgz`，在 DSH 的「插件 → 添加插件」选择本地压缩包。文件已包含构建产物，沿用现有 DSH 宿主提供的依赖。设置页中的插件名为「会话恢复」。[GitHub Releases](https://github.com/leon-test10/dsh-resilience/releases)
 
 桌面安装请使用桌面客户端内的插件管理器。使用 DSH Web 命令行时可执行：
 
 ```sh
-dsh plugin --profile web add ./dsh-resilience-0.1.1.tgz
+dsh plugin --profile web add ./dsh-resilience-0.2.0.tgz
 ```
 
 声明的宿主范围为 `>=0.2.1-rc.2 <0.3.0-0`。本地压缩包不需要在员工电脑编译。DSH 安装器仍可能解析已有 profile 的依赖，能否在完全断网的既有配置中安装取决于该配置的依赖缓存。
+
+## 验证拦截与调整设置
+
+输入框旁的「仅故障恢复」会启用恢复和检测。发生流内截断时，可以在「会话恢复 → 状态与日志」查看「循环打断」计数和最近的续跑记录。宿主的原始会话包含 `dsh-resilience:reasoning-loop` 或 `dsh-resilience:output-loop` 截断原因，详细日志会记录触发的规则。连续模型调用的纠偏会写入会话过程。
+
+会话恢复设置页提供故障恢复、自主循环、暂停和通知设置。循环检测的高级参数可通过对应 DSH 配置写在插件项的 `config.loopDetection` 下。常用设置如下。
+
+| 参数 | 默认行为 |
+| --- | --- |
+| `escalate` | `steer`，向连续重复的模型调用插入纠偏。可选 `warn`（记录提醒）或 `cancel`（取消当前轮） |
+| `maxThinkingSteps` / `maxFires` | 连续调用阈值为 3，每个运行中的会话最多触发 4 次跨调用干预 |
+| `breakCorrection` / `resumeAfterBreak` | 两项默认开启。流内截断后附加纠偏说明，最多自动续跑一次 |
+| `shortPhraseLoop` | 默认开启额外的短语复读规则 |
+
+`loopDetection` 同时支持上游的相似度、周期、重复长度与短语集中度参数。字段的默认值见 [检测配置源码](src/shared/loop-detection.ts)。
+
+查某次生成是否本应触发时，可用 Node.js 24 或更新版本，在本地重放原始会话 `session.v4.jsonl` 或 `session.v4.jsonl.zstd`。导出的聊天 Markdown 无法还原流内事件。
+
+```sh
+npm run analyze -- /path/to/session.v4.jsonl.zstd
+```
 
 ## 开发
 

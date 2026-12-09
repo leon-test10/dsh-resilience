@@ -77,6 +77,51 @@ export declare const AutoContinueSchema: z<Schemastery.ObjectS<{
     showComposerToggle: z<boolean, boolean>;
     /** Loop guard: detect a running turn spinning in place and restart it. */
     loopGuard: z<boolean, boolean>;
+    loopDetection: z<Schemastery.ObjectS<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>, Schemastery.ObjectT<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>>;
     /** A model message shorter than this many chars counts as a short sentence (loop signal). */
     loopShortChars: z<number, number>;
     /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */
@@ -164,6 +209,51 @@ export declare const AutoContinueSchema: z<Schemastery.ObjectS<{
     showComposerToggle: z<boolean, boolean>;
     /** Loop guard: detect a running turn spinning in place and restart it. */
     loopGuard: z<boolean, boolean>;
+    loopDetection: z<Schemastery.ObjectS<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>, Schemastery.ObjectT<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>>;
     /** A model message shorter than this many chars counts as a short sentence (loop signal). */
     loopShortChars: z<number, number>;
     /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */
@@ -254,6 +344,51 @@ export declare const Config: z<Schemastery.ObjectS<{
     showComposerToggle: z<boolean, boolean>;
     /** Loop guard: detect a running turn spinning in place and restart it. */
     loopGuard: z<boolean, boolean>;
+    loopDetection: z<Schemastery.ObjectS<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>, Schemastery.ObjectT<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>>;
     /** A model message shorter than this many chars counts as a short sentence (loop signal). */
     loopShortChars: z<number, number>;
     /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */
@@ -341,6 +476,51 @@ export declare const Config: z<Schemastery.ObjectS<{
     showComposerToggle: z<boolean, boolean>;
     /** Loop guard: detect a running turn spinning in place and restart it. */
     loopGuard: z<boolean, boolean>;
+    loopDetection: z<Schemastery.ObjectS<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>, Schemastery.ObjectT<{
+        maxThinkingSteps: z<number, number>;
+        minReasoningChars: z<number, number>;
+        similarityThreshold: z<number, number>;
+        escalate: z<"warn" | "steer" | "cancel", "warn" | "steer" | "cancel">;
+        maxFires: z<number, number>;
+        cancelCause: z<string, string>;
+        maxRepeatedText: z<number, number>;
+        maxRepeatedCycleChars: z<number, number>;
+        minRepeatedCycleChars: z<number, number>;
+        maxRepeatedReasoningCycleChars: z<number, number>;
+        minRepeatedReasoningCycleChars: z<number, number>;
+        maxRepeatedReasoningLineChars: z<number, number>;
+        minRepeatedReasoningLineCoverage: z<number, number>;
+        minRepeatedReasoningLineConcentration: z<number, number>;
+        maxRepeatedTextLineChars: z<number, number>;
+        minRepeatedTextLineCoverage: z<number, number>;
+        minRepeatedTextLineConcentration: z<number, number>;
+        breakCode: z<string, string>;
+        breakCorrection: z<boolean, boolean>;
+        resumeAfterBreak: z<boolean, boolean>;
+        shortPhraseLoop: z<boolean, boolean>;
+    }>>;
     /** A model message shorter than this many chars counts as a short sentence (loop signal). */
     loopShortChars: z<number, number>;
     /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */

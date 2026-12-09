@@ -52,7 +52,9 @@ import {
   type ToolRepeatSignal,
 } from '../shared/core.ts';
 import { probeConnectivity, type ConnectivityProbe } from './connectivity.ts';
-import { ReasoningLoopBreaker } from '../vendor/loop-detector.ts';
+import { LoopDetector, type StallReason } from '../vendor/loop-detector.ts';
+import type { LoopDetectionConfig } from '../shared/loop-detection.ts';
+import { StreamLoopMonitor } from './loop-monitor.ts';
 
 const NOTICE_COPY = {
   zh: {
@@ -139,18 +141,22 @@ const LOOP_GUARD_CANCEL_CAUSE = {
   reason: 'dsh-resilience:loop-guard',
 } as const;
 const REASONING_LOOP_CANCEL_CAUSE = { kind: 'hook', reason: 'dsh-resilience:reasoning-loop' } as const;
-const REASONING_RECOVERY = 'loop:reasoning';
-const REASONING_THRESHOLDS = {
-  maxRepeatedReasoningCycleChars: 512,
-  minRepeatedReasoningCycleChars: 512,
-  maxRepeatedReasoningLineChars: 2048,
-  minRepeatedReasoningLineCoverage: 0.6,
-  minRepeatedReasoningLineConcentration: 4,
-};
+const OUTPUT_LOOP_CANCEL_CAUSE = { kind: 'hook', reason: 'dsh-resilience:output-loop' } as const;
+const STALL_CANCEL_PREFIX = 'dsh-resilience:stall:';
+const STREAM_RECOVERY = 'loop:stream';
+const STREAM_NOTICE_SOURCE = 'plugin:dsh-resilience-guard';
 
-function isReasoningLoopEnd(value: unknown): boolean {
-  if (readCancelCause(value) !== 'hook') return false;
-  return (value as { reason: { reason?: unknown } }).reason.reason === REASONING_LOOP_CANCEL_CAUSE.reason;
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'plugin:dsh-resilience-guard': { kind: typeof STREAM_NOTICE_SOURCE; form: 'notice'; summary: string };
+  }
+}
+
+function modelGuardEnd(value: unknown): 'stream' | 'stall' | undefined {
+  if (readCancelCause(value) !== 'hook') return undefined;
+  const reason = (value as { reason: { reason?: unknown } }).reason.reason;
+  if (reason === REASONING_LOOP_CANCEL_CAUSE.reason || reason === OUTPUT_LOOP_CANCEL_CAUSE.reason) return 'stream';
+  if (typeof reason === 'string' && reason.startsWith(STALL_CANCEL_PREFIX)) return 'stall';
 }
 
 /**
@@ -684,6 +690,7 @@ export class AutoContinueRunner {
   private readonly disposeSessionEvents: () => void;
   private readonly disposeInboxEvents: () => void;
   private readonly disposeReasoningStream: () => void;
+  private readonly callDetectors = new WeakMap<Agent, { key: string; detector: LoopDetector }>();
   private disposed = false;
   private readonly bootScannedSessions = new WeakSet<Session>();
   /** Also bound diagnostics when even an agent's session getter is unavailable. */
@@ -726,10 +733,11 @@ export class AutoContinueRunner {
       if (!isAgentLoopRequest(options) || options.sessionId === undefined) return next();
       const sessionId = options.sessionId;
       const state = this.states.get(sessionId);
-      if (!state?.running || !this.sessionConfig(sessionId).loopGuard || this.isSubagent(sessionId, state)) {
+      const agent = this.ctx.agents.get(sessionId);
+      if (!state?.running || state.maintenanceTurn !== undefined || !agent || !this.modelGuardEnabled(sessionId)) {
         return next();
       }
-      return this.watchReasoning(sessionId, state, next());
+      return this.watchModelStream(sessionId, state, agent, next());
     });
     // 单实例事件源: 宿主进程内的会话事件 firehose, 天然覆盖所有会话。
     this.disposeSessionEvents = ctx.on('session/event', (session, event) => {
@@ -1409,57 +1417,124 @@ export class AutoContinueRunner {
     }
   }
 
-  /**
-   * 打断运行中的回合: cancel(带来源标记)+ 进冷却。
-   * 只有随后持久化的 turn/end 精确携带专属 hook cause 时,
-   * 才会用 loopText 重启回合——DSH 的 first-cause 语义保证用户 Stop 优先。
-   */
-  private async *watchReasoning(
-    sessionId: SessionId, state: SessionState, stream: AsyncIterable<StreamChunk>,
+  private modelGuardEnabled(sessionId: SessionId): boolean {
+    if (!this.ownSessionConfig(sessionId).loopGuard) return false;
+    // The stream guard can protect a child, while Auto Continue separately decides
+    // whether that child may be automatically resumed at all.
+    return !this.isSubagentSession(sessionId) || this.resolveSubagentMode(sessionId) !== 'off';
+  }
+
+  private callDetector(agent: Agent, config: LoopDetectionConfig): LoopDetector {
+    const key = `${config.maxThinkingSteps}:${config.minReasoningChars}:${config.similarityThreshold}:${config.maxFires}`;
+    let entry = this.callDetectors.get(agent);
+    if (!entry || entry.key !== key) {
+      entry = { key, detector: new LoopDetector(config) };
+      this.callDetectors.set(agent, entry);
+    }
+    return entry.detector;
+  }
+
+  private handleStalledCall(sessionId: SessionId, state: SessionState, agent: Agent, reason: StallReason): void {
+    const config = this.getConfig();
+    const { escalate, cancelCause } = config.loopDetection;
+    const zh = config.locale === 'zh';
+    const summary = reason === 'reasoning-only'
+      ? (zh ? '连续多次只有推理' : 'Several calls produced reasoning only')
+      : (zh ? '连续复述同样的推理' : 'Several calls repeated the same reasoning');
+    const instruction = zh
+      ? '请根据已有结果换一个具体步骤，调用所需工具或直接给出已有结论。'
+      : 'Use the available results and take a different concrete step, call the appropriate tool, or answer from what is known.';
+    this.log(`循环守卫 ${sessionId} ${reason} (${escalate})`);
+    if (escalate === 'cancel') {
+      this.interruptLoop(sessionId, state, { kind: 'hook', reason: `${STALL_CANCEL_PREFIX}${cancelCause}` });
+      return;
+    }
+    const detail = escalate === 'warn'
+      ? (zh ? '请检查是否还有进展。' : 'Check whether new progress is being made.')
+      : instruction;
+    this.sendLoopNotice(sessionId, agent, `${summary}. ${detail}`, summary, escalate);
+    this.bumpStat({ code: reason });
+  }
+
+  private sendLoopNotice(sessionId: SessionId, agent: Agent, text: string, summary: string, mode: 'warn' | 'steer'): void {
+    try {
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: STREAM_NOTICE_SOURCE, form: 'notice', summary },
+      });
+      if (mode === 'warn') agent.inject(message);
+      else agent.steer(message);
+    } catch (error) {
+      this.log(`循环提示发送失败 ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async *watchModelStream(
+    sessionId: SessionId, state: SessionState, agent: Agent, stream: AsyncIterable<StreamChunk>,
   ): AsyncIterable<StreamChunk> {
-    const breaker = new ReasoningLoopBreaker(REASONING_THRESHOLDS);
+    const monitor = new StreamLoopMonitor(this.getConfig().loopDetection);
     const turn = state.outputTurn;
-    const openReasoning = new Map<number, string>();
+    const blocks = new Map<number, { type: 'reasoning' | 'text'; text: string }>();
     const active = () => !this.disposed && state.running && state.outputTurn === turn &&
-      !state.loopFired && this.sessionConfig(sessionId).loopGuard;
+      !state.loopFired && this.modelGuardEnabled(sessionId);
     let hasTool = false;
+    let hasText = false;
+    let reasoning = '';
+    let completed = false;
     for await (const chunk of stream) {
+      if (chunk.type === 'finish') completed = chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens';
       if (chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
         hasTool = true;
       }
-      if (chunk.type === 'block-start' && chunk.blockType === 'reasoning') openReasoning.set(chunk.index, '');
-      if (chunk.type === 'block-end') openReasoning.delete(chunk.index);
-      if (chunk.type === 'reasoning-delta') {
-        const previous = openReasoning.get(chunk.index);
-        if (!hasTool && active() && breaker.push(chunk.text)) {
-          if (previous !== undefined) {
-            // The assembler commits the closing payload instead of replaying the deltas.
-            // Keep the non-repeating prefix for a periodic tail. A shuffled phrase pool
-            // has no reliable cut boundary, so omit that incomplete block.
-            const prefix = breaker.trippedBy === 'reasoning-cycle'
-              ? (previous + chunk.text).slice(0, Math.max(0, previous.length + chunk.text.length - breaker.repeatedChars))
-              : '';
-            yield { type: 'block-end', index: chunk.index, block: { type: 'reasoning', text: prefix } };
+      if (chunk.type === 'block-start' && (chunk.blockType === 'reasoning' || chunk.blockType === 'text')) {
+        blocks.set(chunk.index, { type: chunk.blockType, text: '' });
+      }
+      if (chunk.type === 'block-end') {
+        const observed = blocks.get(chunk.index);
+        if (observed?.text === '' && chunk.block.type === 'reasoning') reasoning += chunk.block.text;
+        if (chunk.block.type === 'text' && chunk.block.text.trim()) hasText = true;
+        if (chunk.block.type === 'tool-call') hasTool = true;
+        blocks.delete(chunk.index);
+      }
+      if (chunk.type === 'reasoning-delta' || chunk.type === 'text-delta') {
+        const channel = chunk.type === 'reasoning-delta' ? 'reasoning' : 'text';
+        if (channel === 'reasoning') reasoning += chunk.text;
+        else if (chunk.text.trim()) hasText = true;
+        const block = blocks.get(chunk.index);
+        const hit = !hasTool && active() ? monitor.observe(channel, chunk.text) : undefined;
+        if (hit) {
+          if (block !== undefined) {
+            // The closing block overrides accumulated deltas in DSH's assembler.
+            // Only the known repeating section is removed when it has a clear boundary.
+            const text = block.text + chunk.text;
+            const prefix = hit.prefixToKeep ? text.slice(0, Math.max(0, text.length - hit.repeatedChars)) : '';
+            yield { type: 'block-end', index: chunk.index, block: { type: block.type, text: prefix } };
             if (!active()) return;
           }
-          if (this.interruptLoop(sessionId, state, REASONING_LOOP_CANCEL_CAUSE)) {
-            this.log(`已截断重复推理 ${sessionId} (${breaker.trippedBy}, ${breaker.repeatedChars} 字符)`);
+          const cause = channel === 'reasoning' ? REASONING_LOOP_CANCEL_CAUSE : OUTPUT_LOOP_CANCEL_CAUSE;
+          if (this.interruptLoop(sessionId, state, cause)) {
+            this.log(`循环守卫已截断 ${sessionId} (${this.getConfig().loopDetection.breakCode}, ${hit.rule}, ${hit.repeatedChars} 字符)`);
             return;
           }
-          // A closed block must never receive another delta, even if an agent has disappeared.
-          if (previous !== undefined) return;
+          if (block !== undefined) return;
         }
-        if (previous !== undefined) openReasoning.set(chunk.index, previous + chunk.text);
+        if (block !== undefined) block.text += chunk.text;
       }
       yield chunk;
+    }
+    if (completed && active()) {
+      const detector = this.callDetector(agent, this.getConfig().loopDetection);
+      detector.observe({ hasOutput: hasText || hasTool, reasoning });
+      const fire = detector.takeFire();
+      if (fire) this.handleStalledCall(sessionId, state, agent, fire);
     }
   }
 
   private interruptLoop(
     sessionId: SessionId, state: SessionState,
-    cause: typeof LOOP_GUARD_CANCEL_CAUSE | typeof REASONING_LOOP_CANCEL_CAUSE = LOOP_GUARD_CANCEL_CAUSE,
+    cause: { kind: 'hook'; reason: string } = LOOP_GUARD_CANCEL_CAUSE,
   ): boolean {
-    if (this.isSubagent(sessionId, state) || state.loopFired) return false;
+    if (state.loopFired || (cause === LOOP_GUARD_CANCEL_CAUSE && this.isSubagent(sessionId, state))) return false;
     // 打断本身受冷却约束: 距上次打断/发送太近时不再打断, 防止反复打断刷屏
     if (cause === LOOP_GUARD_CANCEL_CAUSE && Date.now() - state.lastAttemptAt < this.cooldownFor(state)) {
       this.log(`跳过循环打断 ${sessionId}: 处于冷却期`);
@@ -1517,8 +1592,8 @@ export class AutoContinueRunner {
         this.cancelPending(sessionId, '宿主自行开启新回合');
         break;
       case 'turn/end': {
-        const reasoningLoopEnd = isReasoningLoopEnd(event.data.reason);
-        if (reasoningLoopEnd && (!state.loopFired || state.outputTurn !== event.data.turn)) break;
+        const guardEnd = modelGuardEnd(event.data.reason);
+        if (guardEnd && (!state.loopFired || state.outputTurn !== event.data.turn)) break;
         state.running = false;
         const loopCancelPending = state.loopFired;
         state.loopFired = false;
@@ -1545,14 +1620,25 @@ export class AutoContinueRunner {
           console.error(`[dsh-resilience] 忽略畸形 turn/end ${sessionId}: reason 无法解释`);
           break;
         }
-        if (reasoningLoopEnd) {
-          this.bumpStat({ looped: 1 });
-          if (state.reasoningResumeUsed || state.tools.hasUnconfirmedResult()) {
-            this.log(`重复推理已停止 ${sessionId}: 请确认会话状态后手动继续`);
-          } else if (!this.sessionConfig(sessionId).paused) {
+        if (guardEnd) {
+          const config = this.sessionConfig(sessionId);
+          this.bumpStat({ looped: 1, code: guardEnd === 'stream' ? config.loopDetection.breakCode : 'STALL_CANCELLED' });
+          const resume = guardEnd === 'stream' && config.loopDetection.resumeAfterBreak &&
+            !state.reasoningResumeUsed && !state.tools.hasUnconfirmedResult() && !config.paused;
+          if (resume) {
             state.reasoningResumeUsed = true;
-            this.schedule(sessionId, REASONING_RECOVERY);
+            this.schedule(sessionId, STREAM_RECOVERY);
+          } else {
+            this.log(`循环已停止 ${sessionId}: 等待手动继续`);
+            const agent = this.ctx.agents.get(sessionId);
+            if (guardEnd === 'stream' && config.loopDetection.breakCorrection && agent) {
+              this.sendLoopNotice(sessionId, agent, config.loopText,
+                config.locale === 'zh' ? '会话恢复已截断复读' : 'Session Recovery stopped repetitive output', 'warn');
+            }
           }
+          if (config.notify) this.notify(sessionId, config.locale === 'zh' ? '会话恢复已截断循环' : 'Session Recovery stopped a loop',
+            config.locale === 'zh' ? (resume ? '已安排一次恢复尝试。' : '会话已停止，等待手动处理。')
+              : (resume ? 'One recovery attempt was scheduled.' : 'The session is waiting for you.'));
           break;
         }
         if (reasonKind === 'no-visible-output' || (reasonKind === 'completed' && turnOutput === 'silent')) {
@@ -1677,6 +1763,8 @@ export class AutoContinueRunner {
         if (isOurEcho(state, event)) break; // 我们自己的回显(跨标签页识别)
         if (event.data.source.kind === 'user') {
           state.reasoningResumeUsed = false;
+          const agent = this.ctx.agents.get(sessionId);
+          if (agent) this.callDetectors.get(agent)?.detector.reset();
           // 用户手动介入: 清零上限与跨标签页发送计数
           state.consecutive = 0;
           state.recovering = false;
@@ -1922,6 +2010,7 @@ export class AutoContinueRunner {
 
   /** 按调度原因选择续跑模板: loop 重启、无输出回合、max-tokens、自主循环, 其余用通用继续文本。 */
   private templateFor(config: AutoContinueConfig, reason: string): string {
+    if (reason === STREAM_RECOVERY && !config.loopDetection.breakCorrection) return config.continueText;
     if (reason.startsWith('loop:')) return config.loopText;
     // 自主循环的两种原因都用循环文本(顺序在 `:silent` 之前: 循环模式决定文本)。
     if (isLoopReason(reason)) return config.continueTextLoop;
@@ -2212,7 +2301,8 @@ export class AutoContinueRunner {
     const state = this.state(sessionId);
     const config = this.sessionConfig(sessionId);
     const manualResume = force && reason === MANUAL_NOTIFICATION_REASON;
-    if (reason === REASONING_RECOVERY && (!config.loopGuard || state.tools.hasUnconfirmedResult())) return;
+    if (reason === STREAM_RECOVERY && (!this.modelGuardEnabled(sessionId) ||
+        !config.loopDetection.resumeAfterBreak || state.tools.hasUnconfirmedResult())) return;
     if (reason.endsWith(':silent') && !config.resumeSilentTurns) return;
     // 宽限期内循环被关闭: 发送前必须重新检查开关, 与 :silent 恢复同样处理。
     // 否则「关掉循环」后仍会多发出一次续跑。
@@ -2267,7 +2357,7 @@ export class AutoContinueRunner {
       return;
     }
     const heldGoal = resumesInterruption ? this.heldGoalPhase(agent, config) : undefined;
-    if (reason === REASONING_RECOVERY && agent.inbox.nextTurn.length > 0) {
+    if (reason === STREAM_RECOVERY && agent.inbox.nextTurn.length > 0) {
       state.recovering = false;
       return;
     }
@@ -2280,7 +2370,10 @@ export class AutoContinueRunner {
     try {
       const message = createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: config.usePluginSource ? AUTO_CONTINUE_SOURCE_KIND : 'user' },
+        source: reason === STREAM_RECOVERY
+          ? { kind: STREAM_NOTICE_SOURCE, form: 'notice', summary: config.locale === 'zh'
+            ? '会话恢复：复读后继续一次' : 'Session Recovery: one retry after a loop' }
+          : { kind: config.usePluginSource ? AUTO_CONTINUE_SOURCE_KIND : 'user' },
       });
       // `followup` may publish the matching session event synchronously.
       trackPendingEcho(state, message.id);
@@ -2308,7 +2401,7 @@ export class AutoContinueRunner {
         this.recoveryAttempts.unshift({
           sessionId, at: now, consecutive: state.consecutive,
           reason: manualResume ? 'manual'
-            : reason === 'loop:aborted' ? 'loop-guard'
+            : reason === 'loop:aborted' || reason === STREAM_RECOVERY ? 'loop-guard'
             : reason.endsWith(':silent') || reason === LOOP_SILENT_REASON ? 'silent'
             : reason.endsWith(':interrupted') ? 'interrupted'
             : reason.endsWith(':max-tokens') ? 'max-tokens' : 'error',

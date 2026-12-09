@@ -1,7 +1,7 @@
 {
   "name": "dsh-resilience",
-  "description": "Detect repeated DSH reasoning while it streams and recover interrupted conversations.",
-  "version": "0.1.1",
+  "description": "Break reasoning, output, and tool loops in DSH and recover interrupted conversations.",
+  "version": "0.2.0",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -15,7 +15,11 @@
       "default": "./lib/client.js"
     },
     "./package.json": "./package.json",
-    "./locale/*.json": "./locale/*.json"
+    "./locale/*.json": "./locale/*.json",
+    "./detector": {
+      "types": "./lib/types/detector.d.ts",
+      "default": "./lib/detector.js"
+    }
   },
   "files": [
     "lib",
@@ -24,7 +28,8 @@
     "README.md",
     "LICENSE",
     "LICENSE.loop-guard",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "tools"
   ],
   "dsh": {
     "bundle": {
@@ -45,8 +50,9 @@
     "watch": "node build.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test:runtime": "node tests/reasoning-host-live.mjs 0.2.2-rc.1 && node tests/reasoning-host-live.mjs 0.2.3-alpha.4",
-    "test": "node tests/echo-matching.mjs && node tests/boot-scan-stored-sweep.mjs && node tests/restart-resume-guards.mjs && node tests/child-resume-scan.mjs && node tests/offline-and-loop-cap.mjs && node tests/loop-guard-progress.mjs && node tests/scan-on-boot.mjs && node tests/boot-scan-isolation.mjs && node tests/silent-turn-boundaries.mjs && node tests/autonomous-loop.mjs && node tests/loop-stop-marker.mjs && node tests/session-modes.mjs && node tests/manual-resume-pauses.mjs && node tests/stats-freshness.mjs && node tests/failure-classification.mjs && node tests/simulate-host.mjs && node tests/settings-host-compat.mjs && node tests/simulate-client-loader.mjs && node tests/client-settings-services.mjs && node tests/client-settings-form.mjs && node tests/locale-mirror-bounded.mjs && node tests/settings-card-ui.mjs && node tests/settings-card-native.mjs && node tests/composer-toggle.mjs && node tests/settings-notifications.mjs && node tests/maintenance-turns.mjs && node --test tests/reasoning-recovery.mjs",
-    "prepack": "npm run build"
+    "test": "node tests/echo-matching.mjs && node tests/boot-scan-stored-sweep.mjs && node tests/restart-resume-guards.mjs && node tests/child-resume-scan.mjs && node tests/offline-and-loop-cap.mjs && node tests/loop-guard-progress.mjs && node tests/scan-on-boot.mjs && node tests/boot-scan-isolation.mjs && node tests/silent-turn-boundaries.mjs && node tests/autonomous-loop.mjs && node tests/loop-stop-marker.mjs && node tests/session-modes.mjs && node tests/manual-resume-pauses.mjs && node tests/stats-freshness.mjs && node tests/failure-classification.mjs && node tests/simulate-host.mjs && node tests/settings-host-compat.mjs && node tests/simulate-client-loader.mjs && node tests/client-settings-services.mjs && node tests/client-settings-form.mjs && node tests/locale-mirror-bounded.mjs && node tests/settings-card-ui.mjs && node tests/settings-card-native.mjs && node tests/composer-toggle.mjs && node tests/settings-notifications.mjs && node tests/maintenance-turns.mjs && node --test tests/reasoning-recovery.mjs tests/model-guard.mjs tests/loop-detector-upstream.mjs tests/loop-analyzer-upstream.mjs",
+    "prepack": "npm run build",
+    "analyze": "node tools/analyze-session.mjs"
   },
   "keywords": [
     "dsh",

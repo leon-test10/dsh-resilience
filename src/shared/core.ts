@@ -5,6 +5,7 @@
  * 以及回显识别。引擎迁入 host 后(0.8.0), 浏览器半侧只 re-export 本模块。
  */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import { LOOP_DETECTION_DEFAULTS, resolveLoopDetection, type LoopDetectionConfig, type LoopDetectionSettings } from './loop-detection.ts';
 
 export const AUTO_CONTINUE_SOURCE_KIND = 'plugin:dsh-resilience';
 
@@ -171,6 +172,7 @@ export interface AutoContinueSettings {
   showComposerToggle?: boolean;
   /** Loop guard: detect a running turn spinning in place (short talk without tools, or the same tool repeating) and restart it. */
   loopGuard?: boolean;
+  loopDetection?: LoopDetectionSettings;
   /** A model message shorter than this many chars counts as a "short sentence" (loop signal). */
   loopShortChars?: number;
   /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */
@@ -200,7 +202,7 @@ export interface AutoContinueSettings {
 }
 
 /** Fully resolved configuration (built-in defaults + user overrides). */
-export type AutoContinueConfig = Required<AutoContinueSettings>;
+export type AutoContinueConfig = Required<AutoContinueSettings> & { loopDetection: LoopDetectionConfig };
 
 /** Effective built-in defaults; localized text fields use English until a browser locale is mirrored. */
 export const DEFAULT_CONFIG: AutoContinueConfig = {
@@ -228,6 +230,7 @@ export const DEFAULT_CONFIG: AutoContinueConfig = {
   sessionModes: {},
   showComposerToggle: true,
   loopGuard: true,
+  loopDetection: LOOP_DETECTION_DEFAULTS,
   loopShortChars: 40,
   loopWindowMs: 30000,
   loopShortCount: 12,
@@ -322,6 +325,7 @@ export function resolveConfig(section: AutoContinueSettings | undefined): AutoCo
       ? value.sessionModes : {},
     showComposerToggle: booleanOr(value.showComposerToggle, DEFAULT_CONFIG.showComposerToggle),
     loopGuard: booleanOr(value.loopGuard, DEFAULT_CONFIG.loopGuard),
+    loopDetection: resolveLoopDetection(value.loopDetection),
     loopShortChars: Math.max(1, numberOr(value.loopShortChars, DEFAULT_CONFIG.loopShortChars)),
     loopWindowMs: Math.max(1000, numberOr(value.loopWindowMs, DEFAULT_CONFIG.loopWindowMs)),
     loopShortCount: Math.max(2, numberOr(value.loopShortCount, DEFAULT_CONFIG.loopShortCount)),

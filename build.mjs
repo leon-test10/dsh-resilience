@@ -137,8 +137,13 @@ async function writeOutputs(result, isClient) {
 
 async function main() {
   const watch = process.argv.includes("--watch");
+  const detectorOptions = {
+    entryPoints: [join(root, "src/detector.ts")],
+    outfile: join(root, "lib/detector.js"),
+    bundle: true, format: "esm", platform: "node", target: "es2020",
+  };
   if (!watch) {
-    const [clientResult, hostResult] = await Promise.all([build(clientOptions), build(hostOptions)]);
+    const [clientResult, hostResult] = await Promise.all([build(clientOptions), build(hostOptions), build(detectorOptions)]);
     await writeOutputs(clientResult, true);
     await writeOutputs(hostResult, false);
     console.log(
@@ -148,8 +153,10 @@ async function main() {
   }
   const client = await context(clientOptions);
   const host = await context(hostOptions);
+  const detector = await context(detectorOptions);
   await client.watch();
   await host.watch();
+  await detector.watch();
   // HMR-friendly rebuild hook: rewrite the wrapped bundle on every rebuild.
   // (The profile's client-hmr row polls the file and pushes a reload frame.)
   client.onRebuild?.(async (error, result) => {

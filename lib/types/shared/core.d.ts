@@ -5,6 +5,7 @@
  * 以及回显识别。引擎迁入 host 后(0.8.0), 浏览器半侧只 re-export 本模块。
  */
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import { type LoopDetectionConfig, type LoopDetectionSettings } from './loop-detection.ts';
 export declare const AUTO_CONTINUE_SOURCE_KIND = "plugin:dsh-resilience";
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
@@ -136,6 +137,7 @@ export interface AutoContinueSettings {
     showComposerToggle?: boolean;
     /** Loop guard: detect a running turn spinning in place (short talk without tools, or the same tool repeating) and restart it. */
     loopGuard?: boolean;
+    loopDetection?: LoopDetectionSettings;
     /** A model message shorter than this many chars counts as a "short sentence" (loop signal). */
     loopShortChars?: number;
     /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */
@@ -164,7 +166,9 @@ export interface AutoContinueSettings {
     loopStopMarker?: string;
 }
 /** Fully resolved configuration (built-in defaults + user overrides). */
-export type AutoContinueConfig = Required<AutoContinueSettings>;
+export type AutoContinueConfig = Required<AutoContinueSettings> & {
+    loopDetection: LoopDetectionConfig;
+};
 /** Effective built-in defaults; localized text fields use English until a browser locale is mirrored. */
 export declare const DEFAULT_CONFIG: AutoContinueConfig;
 /** Resolve a (possibly partial / not-yet-loaded) settings section to a full config. */

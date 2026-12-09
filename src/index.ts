@@ -15,6 +15,7 @@ import z from '@deepseek-ai/schemastery';
 import { AutoContinueRunner } from './host/engine.ts';
 import { LEGACY_SETTINGS_IMPORTED, migrateLegacySettings, type EntrySettings, type LiveEntrySettings } from './host/settings-migration.ts';
 import { isSessionMode, resolveConfig, type AutoContinueSettings } from './shared/core.ts';
+import { LOOP_DETECTION_DEFAULTS as LOOP } from './shared/loop-detection.ts';
 // Type-only: pulls the `ctx.webServer` Context augmentation.
 import type {} from '@deepseek-ai/dsh-host-webserver';
 import type {} from '@deepseek-ai/dsh-agent';
@@ -92,6 +93,29 @@ const settingsFields = {
   showComposerToggle: z.boolean().default(true),
   /** Loop guard: detect a running turn spinning in place and restart it. */
   loopGuard: z.boolean().default(true),
+  loopDetection: z.object({
+    maxThinkingSteps: z.natural().min(2).max(100).default(LOOP.maxThinkingSteps),
+    minReasoningChars: z.natural().min(256).max(1_000_000).default(LOOP.minReasoningChars),
+    similarityThreshold: z.number().min(0).max(1).default(LOOP.similarityThreshold),
+    escalate: z.union(['warn', 'steer', 'cancel']).default(LOOP.escalate),
+    maxFires: z.natural().min(1).max(100).default(LOOP.maxFires),
+    cancelCause: z.string().default(LOOP.cancelCause),
+    maxRepeatedText: z.natural().max(10_000).default(LOOP.maxRepeatedText),
+    maxRepeatedCycleChars: z.natural().max(4096).default(LOOP.maxRepeatedCycleChars),
+    minRepeatedCycleChars: z.natural().min(2).max(65_536).default(LOOP.minRepeatedCycleChars),
+    maxRepeatedReasoningCycleChars: z.natural().max(4096).default(LOOP.maxRepeatedReasoningCycleChars),
+    minRepeatedReasoningCycleChars: z.natural().min(2).max(65_536).default(LOOP.minRepeatedReasoningCycleChars),
+    maxRepeatedReasoningLineChars: z.natural().max(1_000_000).default(LOOP.maxRepeatedReasoningLineChars),
+    minRepeatedReasoningLineCoverage: z.number().min(0).max(1).default(LOOP.minRepeatedReasoningLineCoverage),
+    minRepeatedReasoningLineConcentration: z.number().min(0).max(100).default(LOOP.minRepeatedReasoningLineConcentration),
+    maxRepeatedTextLineChars: z.natural().max(1_000_000).default(LOOP.maxRepeatedTextLineChars),
+    minRepeatedTextLineCoverage: z.number().min(0).max(1).default(LOOP.minRepeatedTextLineCoverage),
+    minRepeatedTextLineConcentration: z.number().min(0).max(100).default(LOOP.minRepeatedTextLineConcentration),
+    breakCode: z.string().default(LOOP.breakCode),
+    breakCorrection: z.boolean().default(LOOP.breakCorrection),
+    resumeAfterBreak: z.boolean().default(LOOP.resumeAfterBreak),
+    shortPhraseLoop: z.boolean().default(LOOP.shortPhraseLoop),
+  }).default(LOOP),
   /** A model message shorter than this many chars counts as a short sentence (loop signal). */
   loopShortChars: z.natural().min(1).default(40),
   /** Consecutive short sentences within this window (ms) with no tool call in between trip the loop guard. */

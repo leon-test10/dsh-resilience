@@ -1,13 +1,15 @@
 /** Verify echo matching itself, independently of non-user event handling. */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { transform } from 'esbuild';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 
-const source = readFileSync(new URL('../src/shared/core.ts', import.meta.url), 'utf8');
-const compiled = await transform(source, { loader: 'ts', format: 'esm', target: 'node18' });
+const { outputFiles } = await build({
+  entryPoints: [fileURLToPath(new URL('../src/shared/core.ts', import.meta.url))],
+  bundle: true, write: false, format: 'esm', target: 'node18',
+});
 const { freshState, trackPendingEcho, isOurEcho } = await import(
-  `data:text/javascript;base64,${Buffer.from(compiled.code).toString('base64')}`
+  `data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`
 );
 
 for (const kind of ['plugin:dsh-resilience', 'user']) {

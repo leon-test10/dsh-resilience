@@ -16,6 +16,16 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { type AutoContinueConfig, type DayStats, type RecoveryAttempt, type SessionMode, type NotifyAction } from '../shared/core.ts';
 import { type ConnectivityProbe } from './connectivity.ts';
+declare const STREAM_NOTICE_SOURCE = "plugin:dsh-resilience-guard";
+declare module '@deepseek-ai/dsh-llm' {
+    interface MessageSourceMap {
+        'plugin:dsh-resilience-guard': {
+            kind: typeof STREAM_NOTICE_SOURCE;
+            form: 'notice';
+            summary: string;
+        };
+    }
+}
 /**
  * The completion marker counts only when the model writes it as a line of its
  * own, outside a fenced code block. Content the agent reads could otherwise be
@@ -58,6 +68,7 @@ export declare class AutoContinueRunner {
     private readonly disposeSessionEvents;
     private readonly disposeInboxEvents;
     private readonly disposeReasoningStream;
+    private readonly callDetectors;
     private disposed;
     private readonly bootScannedSessions;
     /** Also bound diagnostics when even an agent's session getter is unavailable. */
@@ -183,12 +194,11 @@ export declare class AutoContinueRunner {
     private onAssistantMessage;
     /** 两个循环信号的公共检查; 命中且本回合未打断过则打断。 */
     private checkLoop;
-    /**
-     * 打断运行中的回合: cancel(带来源标记)+ 进冷却。
-     * 只有随后持久化的 turn/end 精确携带专属 hook cause 时,
-     * 才会用 loopText 重启回合——DSH 的 first-cause 语义保证用户 Stop 优先。
-     */
-    private watchReasoning;
+    private modelGuardEnabled;
+    private callDetector;
+    private handleStalledCall;
+    private sendLoopNotice;
+    private watchModelStream;
     private interruptLoop;
     private onSessionEvent;
     private onTurnFailure;
@@ -348,3 +358,4 @@ export declare class AutoContinueRunner {
     /** 从历史事件恢复上一步工具调用状态(扫描路径的幂等护栏)。 */
     private applyGuardFromEvents;
 }
+export {};

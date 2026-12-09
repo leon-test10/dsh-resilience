@@ -32,18 +32,30 @@ try {
   }
   await ctx.plugin((await load('dsh-host-webserver')).default, { host: '127.0.0.1', port: 0 });
   const outcomes = new Map();
+  const thoughts = [
+    'Start from the user objective. The new information is the budget and the desired timeline. A useful answer should compare the baseline and the expected improvements, mentioning all assumptions explicitly. The goal is to avoid jumping immediately to the most expensive choice, so I should first assess the obvious variations.',
+    'The repository already contains a configuration reader and a validator. Check the difference between defaults and explicit overrides, then inspect the expected report in the fixtures. A patch that only modifies the root object may fail on nested service definitions, so a small mapping would make the behavior consistent.',
+  ];
   class Model extends LlmAdapter {
     async *stream(options) {
       const outcome = outcomes.get(options.sessionId);
       assert.ok(outcome, 'expected an agent loop request');
       outcome.requests += 1;
       assert.ok(outcome.requests <= 2, 'a second automatic retry escaped the limit');
+      if (outcome.channel === 'reasoning-only') {
+        const text = thoughts[outcome.requests - 1];
+        yield { type: 'block-start', index: 0, blockType: 'reasoning' };
+        yield { type: 'reasoning-delta', index: 0, text };
+        yield { type: 'block-end', index: 0, block: { type: 'reasoning', text } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       if (outcome.requests === 2) {
         const context = JSON.stringify(options.messages);
         assert.match(context, /Work on this task\./);
         assert.match(context, /different approach/i);
         assert.match(context, /The required input is complete/);
-        assert.doesNotMatch(context, /Let me write|Let me go/);
+        assert.doesNotMatch(context, /Let me write|Let me go|Start\. Again\./);
         outcome.cleanRecovery = true;
         if (outcome.completes) {
           yield { type: 'block-start', index: 0, blockType: 'text' };
@@ -53,11 +65,12 @@ try {
           return;
         }
       }
-      yield { type: 'block-start', index: 0, blockType: 'reasoning' };
-      yield { type: 'reasoning-delta', index: 0, text: 'The required input is complete. ' };
+      const { channel } = outcome;
+      yield { type: 'block-start', index: 0, blockType: channel };
+      yield { type: `${channel}-delta`, index: 0, text: 'The required input is complete. ' };
       for (let index = 0; index < 1000; index++) {
         outcome.loopChunks += 1;
-        yield { type: 'reasoning-delta', index: 0, text: 'Let me write. Let me go. ' };
+        yield { type: `${channel}-delta`, index: 0, text: channel === 'reasoning' ? 'Let me write. Let me go. ' : 'Start. Again. ' };
       }
       throw new Error('The real runtime did not stop the repetitive model');
     }
@@ -65,10 +78,15 @@ try {
   ctx.llm.registerAdapter(['test'], new Model());
   await ctx.plugin(await import(pathToFileURL(join(root, 'lib', 'index.js')).href), {
     scanOnBoot: false, graceMs: 10, cooldownMs: 20, pauseWhenOffline: false, locale: 'en', verbose: false,
+    loopDetection: { maxThinkingSteps: 2, minReasoningChars: 256, escalate: 'cancel' },
   });
-  const abortReason = { kind: 'aborted', reason: { kind: 'hook', reason: 'dsh-resilience:reasoning-loop' } };
-  for (const [sessionId, completes] of [['recovery-completes', true], ['recovery-still-loops', false]]) {
-    const outcome = { requests: 0, loopChunks: 0, cleanRecovery: false, completes };
+  for (const [sessionId, completes, channel] of [
+    ['recovery-completes', true, 'reasoning'],
+    ['recovery-still-loops', false, 'reasoning'],
+    ['visible-output-recovery', true, 'text'],
+  ]) {
+    const abortReason = { kind: 'aborted', reason: { kind: 'hook', reason: `dsh-resilience:${channel === 'text' ? 'output' : 'reasoning'}-loop` } };
+    const outcome = { requests: 0, loopChunks: 0, cleanRecovery: false, completes, channel };
     outcomes.set(sessionId, outcome);
     const { agent } = await ctx.agents.create({ sessionId, agentOptions: { provider: 'test', model: 'local' } });
     const turnEnds = () => agent.session.snapshotEvents().filter(event => event.type === 'turn/end');
@@ -84,7 +102,20 @@ try {
     assert.deepEqual(ends[1], completes ? { kind: 'completed' } : abortReason);
     if (completes) assert.match(JSON.stringify(agent.session.snapshotEvents()), /Task completed after recovery/);
   }
-  console.log(`DSH ${cohort}: clean recovery completed the task, and a repeated failure stopped after one retry`);
+  const sessionId = 'reasoning-only-across-calls';
+  const outcome = { requests: 0, channel: 'reasoning-only' };
+  outcomes.set(sessionId, outcome);
+  const { agent } = await ctx.agents.create({ sessionId, agentOptions: { provider: 'test', model: 'local' } });
+  const turnEnds = () => agent.session.snapshotEvents().filter(event => event.type === 'turn/end');
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Work on this task.' }], source: { kind: 'user' } }));
+  for (let tries = 0; tries < 120 && turnEnds().length < 2; tries++) await delay(25);
+  await delay(150);
+  assert.equal(outcome.requests, 2);
+  assert.deepEqual(turnEnds().map(event => event.data.reason), [
+    { kind: 'completed' },
+    { kind: 'aborted', reason: { kind: 'hook', reason: 'dsh-resilience:stall:thinking-loop' } },
+  ]);
+  console.log(`DSH ${cohort}: reasoning and output loops recovered, a repeated failure stopped, and repeated reasoning-only calls were cancelled`);
 } finally {
   await ctx.fiber.dispose();
   rmSync(root, { recursive: true, force: true });
