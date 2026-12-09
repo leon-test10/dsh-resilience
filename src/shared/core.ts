@@ -565,7 +565,9 @@ interface ToolResultData {
   error?: { name?: string; code?: string };
   message?: {
     source?: { kind?: string; callId?: unknown };
-    content?: Array<{ type?: string; toolCallId?: unknown; content?: unknown; isError?: boolean }>;
+    toolCallId?: unknown;
+    isError?: boolean;
+    content?: readonly { type?: string; toolCallId?: unknown; content?: unknown; isError?: boolean }[];
   };
 }
 
@@ -584,27 +586,32 @@ function resultBlock(data: ToolResultData) {
 }
 
 /**
- * 取工具结果的关联 id。新版 DSH 的权威位置是 message.source.callId，
- * 同时接受模型可见 block 上的 toolCallId；两者冲突时宁可忽略，不猜测配对。
+ * Correlate both the old tool-result block and the current tool-role message.
+ * Conflicting identities are unconfirmed rather than assigned to a call.
  */
 export function toolResultCallId(data: ToolResultData): string | undefined {
-  if (resultBlock(data) === undefined) return undefined;
+  const result = resultBlock(data);
+  const messageId = data.message?.toolCallId;
+  const direct = typeof messageId === 'string' && messageId !== '' ? messageId : undefined;
+  if (result === undefined && direct === undefined) return undefined;
   const sourceId = data.message?.source?.kind === 'tool' ? data.message.source.callId : undefined;
-  const blockId = resultBlock(data)?.toolCallId;
+  const blockId = result?.toolCallId;
   const source = typeof sourceId === 'string' && sourceId !== '' ? sourceId : undefined;
   const block = typeof blockId === 'string' && blockId !== '' ? blockId : undefined;
-  if (source !== undefined && block !== undefined && source !== block) return undefined;
-  return source ?? block;
+  const id = source ?? direct ?? block;
+  if ((direct !== undefined && direct !== id) || (block !== undefined && block !== id)) return undefined;
+  return id;
 }
 
 /** 从 tool/result 事件载荷提取成功与否与文本摘要。 */
 export function toolResultFacts(data: ToolResultData): ToolResultFacts {
   const result = resultBlock(data);
-  const failed = data.error !== undefined || result?.isError === true;
+  const content = result === undefined ? data.message?.content : result.content;
+  const failed = data.error !== undefined || result?.isError === true || data.message?.isError === true;
   return {
     ok: !failed,
-    excerpt: extractText(result?.content, TOOL_RESULT_CAP),
-    identity: stableFingerprint({ content: result?.content ?? [], isError: failed }),
+    excerpt: extractText(content, TOOL_RESULT_CAP),
+    identity: stableFingerprint({ content: content ?? [], isError: failed }),
   };
 }
 
@@ -738,11 +745,13 @@ export class ToolInvocationTracker {
     const surfaceOp = event.surfaceOp;
     if (typeof surfaceOp === 'object' && surfaceOp !== null) {
       const call = this.seenCalls.get(id);
+      const start = 'startSeq' in surfaceOp ? surfaceOp.startSeq : surfaceOp.start;
+      const end = 'endSeq' in surfaceOp ? surfaceOp.endSeq : surfaceOp.end;
       if (
-        surfaceOp.start !== surfaceOp.end ||
+        start !== end ||
         call === undefined ||
         call.result === undefined ||
-        call.resultSeq !== surfaceOp.start
+        call.resultSeq !== start
       ) {
         this.breakCorrelation(this.latest);
         return undefined;
@@ -1040,7 +1049,6 @@ export interface SessionState {
   streamWindow: string[];
   /** 本回合已触发过 loop guard(防重复打断)。 */
   loopFired: boolean;
-  reasoningResumeUsed: boolean;
   /** loop 重启的延迟定时器(冷却结束后再 schedule)。 */
   loopRetryTimer: ReturnType<typeof setTimeout> | undefined;
   /** 冷却期恢复的延迟定时器(等到冷却结束再 schedule, 而不是丢弃这次恢复)。 */
@@ -1100,7 +1108,6 @@ export const freshState = (): SessionState => ({
   streamRepeatRun: 0,
   streamWindow: [],
   loopFired: false,
-  reasoningResumeUsed: false,
   loopRetryTimer: undefined,
   cooldownRetryTimer: undefined,
   offlineWait: undefined,

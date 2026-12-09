@@ -39,19 +39,19 @@ async function run(host, agent, parts, { channel = 'reasoning', text } = {}) {
 }
 
 test('shuffled short fragments trip during generation even without newline or upstream periodic rules', async t => {
-  const { host, agent, actions } = setup(t, { loopDetection: { maxRepeatedReasoningCycleChars: 0, maxRepeatedReasoningLineChars: 0 } });
+  const { host, agent, actions } = setup(t, { loopDetection: { shortPhraseLoop: true, maxRepeatedReasoningCycleChars: 0, maxRepeatedReasoningLineChars: 0 } });
   const phrases = ['Let me check. ', 'Go. ', 'Let me write. ', 'OK. '];
   const order = [0, 1, 0, 3, 2, 2, 1, 0, 0, 2, 3, 0, 1, 1, 2, 0, 3, 3];
   const shuffled = order.map(index => phrases[index]).join('').repeat(25);
   const splitLikeProvider = shuffled.match(/.{1,3}/gu);
   const emitted = await run(host, agent, splitLikeProvider);
   assert.ok(emitted < 125, 'interrupt while the first few phrases are still streaming');
-  assert.match(actions[0].cause.reason, /reasoning-loop$/);
-  assert.equal(actions.length, 1);
+  assert.deepEqual(actions, []);
+  assert.equal(host.stats().looped, 1);
 });
 
 test('distinct short Let me phrases remain valid', async t => {
-  const { host, agent, actions } = setup(t);
+  const { host, agent, actions } = setup(t, { loopDetection: { shortPhraseLoop: true } });
   const verbs = ['check the inputs', 'read earlier notes', 'compare both alternatives', 'find the existing output',
     'review recent changes', 'inspect the request', 'write a small test', 'verify the rendered result',
     'summarize next steps', 'identify an owner', 'list open questions', 'read the current settings',
@@ -61,22 +61,29 @@ test('distinct short Let me phrases remain valid', async t => {
 });
 
 test('consecutive bare Let me phrases trigger without punctuation', async t => {
-  const { host, agent, actions } = setup(t);
+  const { host, agent, actions } = setup(t, { loopDetection: { shortPhraseLoop: true } });
   const repeated = 'Let me '.repeat(400).match(/.{1,2}/gu);
   assert.ok(await run(host, agent, repeated) < 60);
-  assert.match(actions[0].cause.reason, /reasoning-loop$/);
+  assert.deepEqual(actions, []);
+  assert.equal(host.stats().looped, 1);
 });
 
-test('visible output is interrupted and the shared queue schedules just one recovery', async t => {
+test('unlike the opt-in short-phrase rule, the default tolerates a short reasoning burst', async t => {
+  const { host, agent } = setup(t);
+  const repeated = 'Let me '.repeat(12).match(/.{1,2}/gu);
+  await run(host, agent, repeated, { text: 'The artifact has been generated.' });
+  assert.equal(host.stats().looped, 0);
+});
+
+test('visible output is clipped and the host stopping event steers the same turn', async t => {
   const { host, agent, actions } = setup(t);
   const loop = Array(500).fill('Start. Again. ');
   assert.ok(await run(host, agent, loop, { channel: 'text' }) < loop.length);
-  assert.equal(actions.length, 1);
-  assert.match(actions[0].cause.reason, /output-loop$/);
-  host.emit(agent, turnEnd(1, 'aborted', { reason: actions[0].cause }));
-  t.mock.timers.tick(100);
-  assert.equal(agent.followups.length, 1);
-  assert.equal(agent.followups[0].source.kind, 'plugin:dsh-resilience-guard');
+  assert.deepEqual(actions, []);
+  host.turnStopping(agent, 1);
+  assert.equal(agent.followups.length, 0);
+  assert.equal(actions[0].method, 'steer');
+  assert.equal(actions[0].message.source.kind, 'plugin:dsh-resilience-guard');
   assert.equal(host.stats().looped, 1);
 });
 
@@ -118,8 +125,10 @@ test('repeated material is detected across calls that still emit visible output'
 test('stream recovery can be disabled independently from interruption and correction', async t => {
   const { host, agent, actions } = setup(t, { loopDetection: { resumeAfterBreak: false, breakCorrection: false } });
   await run(host, agent, Array(170).fill('Let me run again. '));
-  host.emit(agent, turnEnd(1, 'aborted', { reason: actions[0].cause }));
+  host.turnStopping(agent, 1);
+  host.emit(agent, turnEnd(1, 'completed'));
   t.mock.timers.tick(100);
-  assert.deepEqual(actions.map(action => action.method), ['cancel']);
+  assert.deepEqual(actions, []);
   assert.equal(agent.followups.length, 0);
+  assert.equal(host.stats().looped, 1);
 });

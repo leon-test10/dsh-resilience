@@ -16,16 +16,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { type AutoContinueConfig, type DayStats, type RecoveryAttempt, type SessionMode, type NotifyAction } from '../shared/core.ts';
 import { type ConnectivityProbe } from './connectivity.ts';
-declare const STREAM_NOTICE_SOURCE = "plugin:dsh-resilience-guard";
-declare module '@deepseek-ai/dsh-llm' {
-    interface MessageSourceMap {
-        'plugin:dsh-resilience-guard': {
-            kind: typeof STREAM_NOTICE_SOURCE;
-            form: 'notice';
-            summary: string;
-        };
-    }
-}
 /**
  * The completion marker counts only when the model writes it as a line of its
  * own, outside a fenced code block. Content the agent reads could otherwise be
@@ -68,7 +58,11 @@ export declare class AutoContinueRunner {
     private readonly disposeSessionEvents;
     private readonly disposeInboxEvents;
     private readonly disposeReasoningStream;
+    private readonly disposeStreamStopping;
+    private readonly disposeStreamPreparation;
     private readonly callDetectors;
+    private readonly streamRecoveries;
+    private readonly checkedLoopHistories;
     private disposed;
     private readonly bootScannedSessions;
     /** Also bound diagnostics when even an agent's session getter is unavailable. */
@@ -198,6 +192,10 @@ export declare class AutoContinueRunner {
     private callDetector;
     private handleStalledCall;
     private sendLoopNotice;
+    private streamNotice;
+    private cleanLoopContext;
+    private onStreamTurnStopping;
+    private reportStreamStop;
     private watchModelStream;
     private interruptLoop;
     private onSessionEvent;
@@ -358,4 +356,3 @@ export declare class AutoContinueRunner {
     /** 从历史事件恢复上一步工具调用状态(扫描路径的幂等护栏)。 */
     private applyGuardFromEvents;
 }
-export {};

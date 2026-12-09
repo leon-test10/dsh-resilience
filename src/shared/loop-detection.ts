@@ -24,7 +24,7 @@ export const LOOP_DETECTION_DEFAULTS: LoopDetectionConfig = {
   breakCode: 'REPETITIVE_OUTPUT',
   breakCorrection: true,
   resumeAfterBreak: true,
-  shortPhraseLoop: true,
+  shortPhraseLoop: false,
 };
 
 const integerLimits = {

@@ -38,6 +38,7 @@ import {
   sessionMode,
   sleep,
   todayKey,
+  toolResultFacts,
   trackPendingEcho,
   type AutoContinueConfig,
   type AutoContinueLocale,
@@ -55,6 +56,15 @@ import { probeConnectivity, type ConnectivityProbe } from './connectivity.ts';
 import { LoopDetector, type StallReason } from '../vendor/loop-detector.ts';
 import type { LoopDetectionConfig } from '../shared/loop-detection.ts';
 import { StreamLoopMonitor } from './loop-monitor.ts';
+import {
+  STREAM_NOTICE_SOURCE,
+  STREAM_RECOVERY_COPY,
+  isReasoningReplacement,
+  omitReasoning,
+  recentReasoningLoops,
+  type StreamRecovery,
+  type StreamRecoveryStop,
+} from './stream-recovery.ts';
 
 const NOTICE_COPY = {
   zh: {
@@ -140,23 +150,13 @@ const LOOP_GUARD_CANCEL_CAUSE = {
   kind: 'hook',
   reason: 'dsh-resilience:loop-guard',
 } as const;
-const REASONING_LOOP_CANCEL_CAUSE = { kind: 'hook', reason: 'dsh-resilience:reasoning-loop' } as const;
-const OUTPUT_LOOP_CANCEL_CAUSE = { kind: 'hook', reason: 'dsh-resilience:output-loop' } as const;
 const STALL_CANCEL_PREFIX = 'dsh-resilience:stall:';
-const STREAM_RECOVERY = 'loop:stream';
-const STREAM_NOTICE_SOURCE = 'plugin:dsh-resilience-guard';
+const MAX_STREAM_RECOVERY_STAGES = 2;
 
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'plugin:dsh-resilience-guard': { kind: typeof STREAM_NOTICE_SOURCE; form: 'notice'; summary: string };
-  }
-}
-
-function modelGuardEnd(value: unknown): 'stream' | 'stall' | undefined {
-  if (readCancelCause(value) !== 'hook') return undefined;
+function isModelStallEnd(value: unknown): boolean {
+  if (readCancelCause(value) !== 'hook') return false;
   const reason = (value as { reason: { reason?: unknown } }).reason.reason;
-  if (reason === REASONING_LOOP_CANCEL_CAUSE.reason || reason === OUTPUT_LOOP_CANCEL_CAUSE.reason) return 'stream';
-  if (typeof reason === 'string' && reason.startsWith(STALL_CANCEL_PREFIX)) return 'stall';
+  return typeof reason === 'string' && reason.startsWith(STALL_CANCEL_PREFIX);
 }
 
 /**
@@ -690,7 +690,11 @@ export class AutoContinueRunner {
   private readonly disposeSessionEvents: () => void;
   private readonly disposeInboxEvents: () => void;
   private readonly disposeReasoningStream: () => void;
+  private readonly disposeStreamStopping: () => void;
+  private readonly disposeStreamPreparation: () => void;
   private readonly callDetectors = new WeakMap<Agent, { key: string; detector: LoopDetector }>();
+  private readonly streamRecoveries = new WeakMap<SessionState, StreamRecovery>();
+  private readonly checkedLoopHistories = new WeakSet<Session>();
   private disposed = false;
   private readonly bootScannedSessions = new WeakSet<Session>();
   /** Also bound diagnostics when even an agent's session getter is unavailable. */
@@ -737,7 +741,21 @@ export class AutoContinueRunner {
       if (!state?.running || state.maintenanceTurn !== undefined || !agent || !this.modelGuardEnabled(sessionId)) {
         return next();
       }
-      return this.watchModelStream(sessionId, state, agent, next());
+      return this.watchModelStream(sessionId, state, agent, next(), options.signal);
+    });
+    this.disposeStreamStopping = ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+      this.onStreamTurnStopping(agent, turn, signal);
+    });
+    this.disposeStreamPreparation = ctx.on('agent/pre-step', ({ agent, turn, signal }, next) => {
+      // Other steering can already occupy the next step, so turn-stopping may
+      // be skipped. Clean the preceding cut without asking for another call.
+      const state = this.states.get(agent.session.id);
+      const recovery = state && this.streamRecoveries.get(state);
+      if (recovery?.turn === turn && !signal.aborted && recovery.pending) {
+        this.cleanLoopContext(agent.session, recovery);
+        recovery.pending = undefined;
+      }
+      return next();
     });
     // 单实例事件源: 宿主进程内的会话事件 firehose, 天然覆盖所有会话。
     this.disposeSessionEvents = ctx.on('session/event', (session, event) => {
@@ -914,6 +932,8 @@ export class AutoContinueRunner {
     this.wakeBootScan = undefined;
     this.disposeSessionEvents();
     this.disposeReasoningStream();
+    this.disposeStreamStopping();
+    this.disposeStreamPreparation();
     this.disposeInboxEvents();
     // Unload is an opt-out: never deliver a continuation after disposal.
     for (const controller of this.reviveControllers) controller.abort();
@@ -1145,7 +1165,9 @@ export class AutoContinueRunner {
       event.surfaceOp !== null
     ) {
       // Compaction replacement 不是新消息，也可能 shadow 整段工具结果。
-      this.state(sessionId).tools.recordSurfaceReplacement(event.seq);
+      if (event.type !== 'user/message' || !isReasoningReplacement(session, event)) {
+        this.state(sessionId).tools.recordSurfaceReplacement(event.seq);
+      }
       return;
     }
     if (event.type === 'tool/call') {
@@ -1160,6 +1182,10 @@ export class AutoContinueRunner {
     } else if (event.type === 'tool/result') {
       const state = this.state(sessionId);
       state.tools.recordResult(event);
+      const recovery = this.streamRecoveries.get(state);
+      if (recovery && !recovery.pending && this.tracksOutput(state, event) &&
+          typeof event.surfaceOp !== 'object' && toolResultFacts(event.data).ok &&
+          state.tools.guard().kind === 'done') recovery.progressed = true;
     } else if (event.type === 'step/start') {
       const state = this.state(sessionId);
       if (this.tracksOutput(state, event) && state.turnOutput === 'empty') state.turnOutput = 'silent';
@@ -1176,7 +1202,11 @@ export class AutoContinueRunner {
     } else if (event.type === 'assistant/message') {
       const state = this.state(sessionId);
       if (this.tracksOutput(state, event)) {
-        if (this.hasVisibleContent(event.data.message.content)) state.turnOutput = 'visible';
+        const recovery = this.streamRecoveries.get(state);
+        const hasVisible = this.hasVisibleContent(event.data.message.content);
+        if (recovery?.pending) recovery.pending.message ??= event;
+        else if (recovery && visibleText(this.assistantText(event)) !== '') recovery.progressed = true;
+        if (hasVisible) state.turnOutput = 'visible';
         else if (state.turnOutput === 'empty') state.turnOutput = 'silent';
         // 自主循环的完成标记只读模型自己写出的可见文本, 不看工具结果。
         if (state.turnStopMarker !== '') state.turnVisibleText += this.assistantText(event);
@@ -1458,10 +1488,7 @@ export class AutoContinueRunner {
 
   private sendLoopNotice(sessionId: SessionId, agent: Agent, text: string, summary: string, mode: 'warn' | 'steer'): void {
     try {
-      const message = createUserMessage({
-        content: [{ type: 'text', text }],
-        source: { kind: STREAM_NOTICE_SOURCE, form: 'notice', summary },
-      });
+      const message = this.streamNotice(text, summary);
       if (mode === 'warn') agent.inject(message);
       else agent.steer(message);
     } catch (error) {
@@ -1469,13 +1496,113 @@ export class AutoContinueRunner {
     }
   }
 
+  private streamNotice(text: string, summary: string) {
+    return createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: STREAM_NOTICE_SOURCE, form: 'notice', summary },
+    });
+  }
+
+  private cleanLoopContext(session: Session, recovery: StreamRecovery): void {
+    const pending = recovery.pending;
+    const current = pending?.channel === 'reasoning' ? pending.message : undefined;
+    if (!current) return;
+    const copy = STREAM_RECOVERY_COPY[this.sessionConfig(session.id).locale];
+    try {
+      const cleanHistory = !this.checkedLoopHistories.has(session);
+      const targets = cleanHistory ? [current, ...recentReasoningLoops(session, current.seq)] : [current];
+      let omitted = 0;
+      for (const event of targets) {
+        if (omitReasoning(session, event, this.streamNotice(copy.omitted, copy.omittedTitle))) omitted += 1;
+      }
+      if (cleanHistory) this.checkedLoopHistories.add(session);
+      if (omitted > 0) this.log(`循环守卫 ${session.id}: 模型上下文已省略 ${omitted} 段纯推理复读`);
+    } catch (error) {
+      this.log(`无法清理循环上下文 ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private onStreamTurnStopping(agent: Agent, turn: number, signal: AbortSignal): void {
+    const sessionId = agent.session.id;
+    const state = this.states.get(sessionId);
+    const recovery = state && this.streamRecoveries.get(state);
+    if (!state || recovery?.turn !== turn || signal.aborted || this.disposed) return;
+    const clipped = recovery.pending !== undefined;
+    if (!clipped && (recovery.attempts !== 1 || recovery.awaitingStep || recovery.progressed)) return;
+    this.cleanLoopContext(agent.session, recovery);
+    recovery.pending = undefined;
+    // An already queued instruction owns the next turn. Do not insert a steer
+    // ahead of it or report the user's decision as a recovery failure.
+    if (recovery.epoch !== state.loopEpoch || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) return;
+
+    const config = this.sessionConfig(sessionId);
+    const stageLimit = config.loopDetection.breakCorrection ? MAX_STREAM_RECOVERY_STAGES : 1;
+    if (state.tools.hasUnconfirmedResult()) recovery.stopped = 'tool';
+    else if (!config.loopDetection.resumeAfterBreak || config.paused || !this.modelGuardEnabled(sessionId) ||
+        Date.now() < this.effectivePauseUntil(sessionId) ||
+        (this.isSubagentSession(sessionId) && !this.subagentRecoveryEnabled(sessionId))) recovery.stopped = 'paused';
+    else if (recovery.attempts >= stageLimit || state.consecutive >= config.maxConsecutive) {
+      recovery.stopped = clipped ? 'limit' : 'no-output';
+    }
+    if (recovery.stopped) return;
+
+    const copy = STREAM_RECOVERY_COPY[config.locale];
+    const first = recovery.attempts === 0;
+    const text = config.loopDetection.breakCorrection ? (first ? copy.progress : copy.deliver) : config.continueText;
+    const summary = first ? copy.progressTitle : copy.deliverTitle;
+    try {
+      agent.steer(this.streamNotice(text, summary));
+    } catch (error) {
+      recovery.stopped = 'no-output';
+      this.log(`循环恢复发送失败 ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    const now = Date.now();
+    recovery.attempts += 1;
+    recovery.awaitingStep = true;
+    state.consecutive += 1;
+    state.lastAttemptAt = now;
+    state.pendingRecoveryAt = now;
+    state.recovering = true;
+    this.recoveryAttempts.unshift({ sessionId, at: now, consecutive: state.consecutive, reason: 'loop-guard' });
+    this.recoveryAttempts.length = Math.min(this.recoveryAttempts.length, 20);
+    this.bumpStat({ sent: 1 });
+    this.log(`循环恢复 ${sessionId} (${recovery.attempts}/${stageLimit}): ${summary}`);
+  }
+
+  private reportStreamStop(sessionId: SessionId, state: SessionState, reason: StreamRecoveryStop): void {
+    const copy = STREAM_RECOVERY_COPY[this.sessionConfig(sessionId).locale];
+    const agent = this.ctx.agents.get(sessionId);
+    if (agent && !this.isSubagentSession(sessionId)) {
+      const epoch = state.loopEpoch;
+      // Session publication forbids nested appends from a turn/end observer.
+      queueMicrotask(() => {
+        if (this.disposed || state.running || state.loopEpoch !== epoch || agent.inbox.nextTurn.length > 0 ||
+            this.ctx.agents.get(sessionId) !== agent) return;
+        try {
+          agent.session.append('user/message', this.streamNotice(copy[reason], copy.stoppedTitle), { surfaceOp: 'append' });
+        } catch (error) {
+          this.log(`循环恢复状态保存失败 ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
+    }
+    this.noteRecovery(sessionId, 'error');
+    state.recovering = false;
+    state.loopStopped = true;
+    if (reason === 'limit') this.bumpStat({ gaveUp: 1 });
+    if (this.sessionConfig(sessionId).notify) this.notify(sessionId, copy.stoppedTitle, copy[reason]);
+    this.log(`循环恢复暂停 ${sessionId}: ${reason}`);
+  }
+
   private async *watchModelStream(
-    sessionId: SessionId, state: SessionState, agent: Agent, stream: AsyncIterable<StreamChunk>,
+    sessionId: SessionId, state: SessionState, agent: Agent, stream: AsyncIterable<StreamChunk>, signal?: AbortSignal,
   ): AsyncIterable<StreamChunk> {
     const monitor = new StreamLoopMonitor(this.getConfig().loopDetection);
     const turn = state.outputTurn;
-    const blocks = new Map<number, { type: 'reasoning' | 'text'; text: string }>();
-    const active = () => !this.disposed && state.running && state.outputTurn === turn &&
+    const previousRecovery = this.streamRecoveries.get(state);
+    if (previousRecovery && !previousRecovery.pending) previousRecovery.awaitingStep = false;
+    const blocks = new Map<number, { type: string; text: string }>();
+    const active = () => !signal?.aborted && !this.disposed && state.running && state.outputTurn === turn &&
       !state.loopFired && this.modelGuardEnabled(sessionId);
     let hasTool = false;
     let hasText = false;
@@ -1486,7 +1613,7 @@ export class AutoContinueRunner {
       if (chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
         hasTool = true;
       }
-      if (chunk.type === 'block-start' && (chunk.blockType === 'reasoning' || chunk.blockType === 'text')) {
+      if (chunk.type === 'block-start') {
         blocks.set(chunk.index, { type: chunk.blockType, text: '' });
       }
       if (chunk.type === 'block-end') {
@@ -1502,27 +1629,42 @@ export class AutoContinueRunner {
         else if (chunk.text.trim()) hasText = true;
         const block = blocks.get(chunk.index);
         const hit = !hasTool && active() ? monitor.observe(channel, chunk.text) : undefined;
-        if (hit) {
-          if (block !== undefined) {
-            // The closing block overrides accumulated deltas in DSH's assembler.
-            // Only the known repeating section is removed when it has a clear boundary.
+        if (hit && block && turn !== undefined && [...blocks.values()].every(
+          open => open.type === 'reasoning' || open.type === 'text',
+        )) {
+          const recovery = this.streamRecoveries.get(state) ?? {
+            turn, epoch: state.loopEpoch, attempts: 0, awaitingStep: false, progressed: false,
+          };
+          recovery.progressed = false;
+          recovery.pending = { channel };
+          this.streamRecoveries.set(state, recovery);
+          const code = this.getConfig().loopDetection.breakCode;
+          this.bumpStat({ looped: 1, code });
+          this.log(`循环守卫已收尾 ${sessionId} (${code}, ${hit.rule}, ${hit.repeatedChars} 字符)`);
+          // Preserve pure reasoning in the log. The next-step boundary will
+          // shadow that node in the model projection. Never shadow an answer.
+          const reasoningOnly = channel === 'reasoning' && !hasText;
+          if (reasoningOnly) {
+            block.text += chunk.text;
+            yield chunk;
+          } else if (hit.prefixToKeep) {
             const text = block.text + chunk.text;
-            const prefix = hit.prefixToKeep ? text.slice(0, Math.max(0, text.length - hit.repeatedChars)) : '';
-            yield { type: 'block-end', index: chunk.index, block: { type: block.type, text: prefix } };
-            if (!active()) return;
+            block.text = text.slice(0, Math.max(0, text.length - hit.repeatedChars));
           }
-          const cause = channel === 'reasoning' ? REASONING_LOOP_CANCEL_CAUSE : OUTPUT_LOOP_CANCEL_CAUSE;
-          if (this.interruptLoop(sessionId, state, cause)) {
-            this.log(`循环守卫已截断 ${sessionId} (${this.getConfig().loopDetection.breakCode}, ${hit.rule}, ${hit.repeatedChars} 字符)`);
-            return;
+          if (!active()) return;
+          for (const [index, open] of blocks) {
+            if (open.type === 'reasoning' || open.type === 'text') {
+              yield { type: 'block-end', index, block: { type: open.type, text: open.text } };
+            }
           }
-          if (block !== undefined) return;
+          yield { type: 'finish', reason: { kind: 'stop' } };
+          return;
         }
         if (block !== undefined) block.text += chunk.text;
       }
       yield chunk;
     }
-    if (completed && active()) {
+    if (completed && active() && !this.streamRecoveries.has(state)) {
       const detector = this.callDetector(agent, this.getConfig().loopDetection);
       detector.observe({ hasOutput: hasText || hasTool, reasoning });
       const fire = detector.takeFire();
@@ -1563,6 +1705,7 @@ export class AutoContinueRunner {
     const state = this.state(sessionId);
     switch (event.type) {
       case 'turn/start':
+        this.streamRecoveries.delete(state);
         state.running = true;
         state.maintenanceTurn = isMaintenanceTurnStart(event) ? event.data.turn : undefined;
         if (state.maintenanceTurn !== undefined) state.pendingRecoveryAt = 0;
@@ -1592,8 +1735,10 @@ export class AutoContinueRunner {
         this.cancelPending(sessionId, '宿主自行开启新回合');
         break;
       case 'turn/end': {
-        const guardEnd = modelGuardEnd(event.data.reason);
-        if (guardEnd && (!state.loopFired || state.outputTurn !== event.data.turn)) break;
+        const stallEnd = isModelStallEnd(event.data.reason);
+        if (stallEnd && (!state.loopFired || state.outputTurn !== event.data.turn)) break;
+        const streamRecovery = this.streamRecoveries.get(state);
+        this.streamRecoveries.delete(state);
         state.running = false;
         const loopCancelPending = state.loopFired;
         state.loopFired = false;
@@ -1620,25 +1765,18 @@ export class AutoContinueRunner {
           console.error(`[dsh-resilience] 忽略畸形 turn/end ${sessionId}: reason 无法解释`);
           break;
         }
-        if (guardEnd) {
-          const config = this.sessionConfig(sessionId);
-          this.bumpStat({ looped: 1, code: guardEnd === 'stream' ? config.loopDetection.breakCode : 'STALL_CANCELLED' });
-          const resume = guardEnd === 'stream' && config.loopDetection.resumeAfterBreak &&
-            !state.reasoningResumeUsed && !state.tools.hasUnconfirmedResult() && !config.paused;
-          if (resume) {
-            state.reasoningResumeUsed = true;
-            this.schedule(sessionId, STREAM_RECOVERY);
-          } else {
-            this.log(`循环已停止 ${sessionId}: 等待手动继续`);
-            const agent = this.ctx.agents.get(sessionId);
-            if (guardEnd === 'stream' && config.loopDetection.breakCorrection && agent) {
-              this.sendLoopNotice(sessionId, agent, config.loopText,
-                config.locale === 'zh' ? '会话恢复已截断复读' : 'Session Recovery stopped repetitive output', 'warn');
-            }
+        if (stallEnd) {
+          this.bumpStat({ looped: 1, code: 'STALL_CANCELLED' });
+          break;
+        }
+        if (streamRecovery?.turn === event.data.turn && !streamRecovery.progressed &&
+            (reasonKind === 'completed' || reasonKind === 'no-visible-output' || reasonKind === 'max-tokens')) {
+          const agent = this.ctx.agents.get(sessionId);
+          if (streamRecovery.epoch === state.loopEpoch && !agent?.inbox.nextTurn.length) {
+            this.reportStreamStop(sessionId, state, streamRecovery.stopped ?? 'no-output');
           }
-          if (config.notify) this.notify(sessionId, config.locale === 'zh' ? '会话恢复已截断循环' : 'Session Recovery stopped a loop',
-            config.locale === 'zh' ? (resume ? '已安排一次恢复尝试。' : '会话已停止，等待手动处理。')
-              : (resume ? 'One recovery attempt was scheduled.' : 'The session is waiting for you.'));
+          // A soft-clipped call ends as completed in DSH. Neither the normal
+          // silent-turn path nor autonomous mode should restart this recovery.
           break;
         }
         if (reasonKind === 'no-visible-output' || (reasonKind === 'completed' && turnOutput === 'silent')) {
@@ -1762,7 +1900,6 @@ export class AutoContinueRunner {
       case 'user/message':
         if (isOurEcho(state, event)) break; // 我们自己的回显(跨标签页识别)
         if (event.data.source.kind === 'user') {
-          state.reasoningResumeUsed = false;
           const agent = this.ctx.agents.get(sessionId);
           if (agent) this.callDetectors.get(agent)?.detector.reset();
           // 用户手动介入: 清零上限与跨标签页发送计数
@@ -2010,7 +2147,6 @@ export class AutoContinueRunner {
 
   /** 按调度原因选择续跑模板: loop 重启、无输出回合、max-tokens、自主循环, 其余用通用继续文本。 */
   private templateFor(config: AutoContinueConfig, reason: string): string {
-    if (reason === STREAM_RECOVERY && !config.loopDetection.breakCorrection) return config.continueText;
     if (reason.startsWith('loop:')) return config.loopText;
     // 自主循环的两种原因都用循环文本(顺序在 `:silent` 之前: 循环模式决定文本)。
     if (isLoopReason(reason)) return config.continueTextLoop;
@@ -2301,8 +2437,6 @@ export class AutoContinueRunner {
     const state = this.state(sessionId);
     const config = this.sessionConfig(sessionId);
     const manualResume = force && reason === MANUAL_NOTIFICATION_REASON;
-    if (reason === STREAM_RECOVERY && (!this.modelGuardEnabled(sessionId) ||
-        !config.loopDetection.resumeAfterBreak || state.tools.hasUnconfirmedResult())) return;
     if (reason.endsWith(':silent') && !config.resumeSilentTurns) return;
     // 宽限期内循环被关闭: 发送前必须重新检查开关, 与 :silent 恢复同样处理。
     // 否则「关掉循环」后仍会多发出一次续跑。
@@ -2357,10 +2491,6 @@ export class AutoContinueRunner {
       return;
     }
     const heldGoal = resumesInterruption ? this.heldGoalPhase(agent, config) : undefined;
-    if (reason === STREAM_RECOVERY && agent.inbox.nextTurn.length > 0) {
-      state.recovering = false;
-      return;
-    }
     if (heldGoal !== undefined) {
       state.recovering = false;
       this.log(`跳过 ${sessionId}(${reason}): goal 处于 ${heldGoal}, 不替用户续跑`);
@@ -2370,10 +2500,7 @@ export class AutoContinueRunner {
     try {
       const message = createUserMessage({
         content: [{ type: 'text', text }],
-        source: reason === STREAM_RECOVERY
-          ? { kind: STREAM_NOTICE_SOURCE, form: 'notice', summary: config.locale === 'zh'
-            ? '会话恢复：复读后继续一次' : 'Session Recovery: one retry after a loop' }
-          : { kind: config.usePluginSource ? AUTO_CONTINUE_SOURCE_KIND : 'user' },
+        source: { kind: config.usePluginSource ? AUTO_CONTINUE_SOURCE_KIND : 'user' },
       });
       // `followup` may publish the matching session event synchronously.
       trackPendingEcho(state, message.id);
@@ -2401,7 +2528,7 @@ export class AutoContinueRunner {
         this.recoveryAttempts.unshift({
           sessionId, at: now, consecutive: state.consecutive,
           reason: manualResume ? 'manual'
-            : reason === 'loop:aborted' || reason === STREAM_RECOVERY ? 'loop-guard'
+            : reason === 'loop:aborted' ? 'loop-guard'
             : reason.endsWith(':silent') || reason === LOOP_SILENT_REASON ? 'silent'
             : reason.endsWith(':interrupted') ? 'interrupted'
             : reason.endsWith(':max-tokens') ? 'max-tokens' : 'error',

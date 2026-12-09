@@ -50,11 +50,15 @@ export function makeHost(overrides = {}) {
       session: {
         id, header, events,
         snapshotEvents() { agent.reads += 1; return [...events]; },
+        append(type, data, options) { agent.appended.push({ type, data, ...options }); },
       },
       reads: 0,
       followups: [],
-      inbox: { nextTurn: [] },
+      steers: [],
+      appended: [],
+      inbox: { nextTurn: [], nextStep: [] },
       followup(message) { this.followups.push(message); },
+      steer(message) { this.steers.push(message); },
     };
     agents.set(id, agent);
     return agent;
@@ -72,6 +76,9 @@ export function makeHost(overrides = {}) {
     stream(request, chunks) {
       const wrap = [...(handlers.get('llm/stream') ?? [])];
       return wrap.reduceRight((next, callback) => () => callback(request, next), () => chunks)();
+    },
+    turnStopping(agent, turn, signal = new AbortController().signal) {
+      for (const callback of handlers.get('agent/turn-stopping') ?? []) callback({ agent, turn, signal });
     },
     /** Register a live agent; the optional `header` carries origin/parentSession lineage. */
     agent(id, events = [], header = {}) { return buildAgent(id, events, header); },

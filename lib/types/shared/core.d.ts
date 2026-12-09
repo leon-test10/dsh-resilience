@@ -260,17 +260,19 @@ interface ToolResultData {
             kind?: string;
             callId?: unknown;
         };
-        content?: Array<{
+        toolCallId?: unknown;
+        isError?: boolean;
+        content?: readonly {
             type?: string;
             toolCallId?: unknown;
             content?: unknown;
             isError?: boolean;
-        }>;
+        }[];
     };
 }
 /**
- * 取工具结果的关联 id。新版 DSH 的权威位置是 message.source.callId，
- * 同时接受模型可见 block 上的 toolCallId；两者冲突时宁可忽略，不猜测配对。
+ * Correlate both the old tool-result block and the current tool-role message.
+ * Conflicting identities are unconfirmed rather than assigned to a call.
  */
 export declare function toolResultCallId(data: ToolResultData): string | undefined;
 /** 从 tool/result 事件载荷提取成功与否与文本摘要。 */
@@ -421,7 +423,6 @@ export interface SessionState {
     streamWindow: string[];
     /** 本回合已触发过 loop guard(防重复打断)。 */
     loopFired: boolean;
-    reasoningResumeUsed: boolean;
     /** loop 重启的延迟定时器(冷却结束后再 schedule)。 */
     loopRetryTimer: ReturnType<typeof setTimeout> | undefined;
     /** 冷却期恢复的延迟定时器(等到冷却结束再 schedule, 而不是丢弃这次恢复)。 */
