@@ -1419,16 +1419,37 @@ export class AutoContinueRunner {
   ): AsyncIterable<StreamChunk> {
     const breaker = new ReasoningLoopBreaker(REASONING_THRESHOLDS);
     const turn = state.outputTurn;
+    const openReasoning = new Map<number, string>();
+    const active = () => !this.disposed && state.running && state.outputTurn === turn &&
+      !state.loopFired && this.sessionConfig(sessionId).loopGuard;
     let hasTool = false;
     for await (const chunk of stream) {
       if (chunk.type === 'tool-call-delta' || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')) {
         hasTool = true;
       }
-      if (chunk.type === 'reasoning-delta' && !hasTool && !this.disposed && state.running &&
-          state.outputTurn === turn && this.sessionConfig(sessionId).loopGuard && breaker.push(chunk.text) &&
-          this.interruptLoop(sessionId, state, REASONING_LOOP_CANCEL_CAUSE)) {
-        this.log(`已截断重复推理 ${sessionId} (${breaker.trippedBy}, ${breaker.repeatedChars} 字符)`);
-        return;
+      if (chunk.type === 'block-start' && chunk.blockType === 'reasoning') openReasoning.set(chunk.index, '');
+      if (chunk.type === 'block-end') openReasoning.delete(chunk.index);
+      if (chunk.type === 'reasoning-delta') {
+        const previous = openReasoning.get(chunk.index);
+        if (!hasTool && active() && breaker.push(chunk.text)) {
+          if (previous !== undefined) {
+            // The assembler commits the closing payload instead of replaying the deltas.
+            // Keep the non-repeating prefix for a periodic tail. A shuffled phrase pool
+            // has no reliable cut boundary, so omit that incomplete block.
+            const prefix = breaker.trippedBy === 'reasoning-cycle'
+              ? (previous + chunk.text).slice(0, Math.max(0, previous.length + chunk.text.length - breaker.repeatedChars))
+              : '';
+            yield { type: 'block-end', index: chunk.index, block: { type: 'reasoning', text: prefix } };
+            if (!active()) return;
+          }
+          if (this.interruptLoop(sessionId, state, REASONING_LOOP_CANCEL_CAUSE)) {
+            this.log(`已截断重复推理 ${sessionId} (${breaker.trippedBy}, ${breaker.repeatedChars} 字符)`);
+            return;
+          }
+          // A closed block must never receive another delta, even if an agent has disappeared.
+          if (previous !== undefined) return;
+        }
+        if (previous !== undefined) openReasoning.set(chunk.index, previous + chunk.text);
       }
       yield chunk;
     }
